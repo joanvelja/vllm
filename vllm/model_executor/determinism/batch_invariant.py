@@ -425,7 +425,7 @@ def matmul_persistent(
     def grid(META):
         return (
             min(
-                NUM_SMS,
+                META["NUM_SMS"],
                 triton.cdiv(M, META["BLOCK_SIZE_M"])
                 * triton.cdiv(N, META["BLOCK_SIZE_N"]),
             ),
@@ -463,6 +463,7 @@ def matmul_persistent(
     split_k, two_pass = _get_matmul_split_k(M, N, K, dtype)
     if two_pass:
         return _matmul_split_k_two_pass(a, b, c, bias, config, split_k)
+    config.setdefault("NUM_SMS", NUM_SMS)
     matmul_kernel_persistent[grid](
         a,
         b,
@@ -478,7 +479,6 @@ def matmul_persistent(
         c.stride(0),
         c.stride(1),  #
         bias.stride(0) if bias is not None else 1,
-        NUM_SMS=NUM_SMS,  #
         A_LARGE=a.numel() > 2**31,
         B_LARGE=b.numel() > 2**31,
         C_LARGE=c.numel() > 2**31,

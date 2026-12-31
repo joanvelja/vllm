@@ -1453,7 +1453,7 @@ _BATCH_INVARIANT_MATMUL_TUNED_CONFIGS: dict[
 _TUNED_MATMUL_CONFIGS_FOR_DEVICE: dict[tuple[int, int], _MatmulShapeConfig] | None = (
     None
 )
-_TUNED_MATMUL_ARCH_FAMILY: str | None = None
+_GENERIC_MATMUL_ARCH: str | None = None
 _TUNED_MATMUL_CONFIGS_RESOLVED = False
 
 _HOPPER_GENERIC_MATMUL_CONFIG = _MatmulShapeConfig(
@@ -1533,7 +1533,7 @@ def _get_tuned_matmul_arch_family(capability: DeviceCapability | None) -> str | 
 
 def resolve_tuned_matmul_configs() -> None:
     global _TUNED_MATMUL_CONFIGS_FOR_DEVICE
-    global _TUNED_MATMUL_ARCH_FAMILY
+    global _GENERIC_MATMUL_ARCH
     global _TUNED_MATMUL_CONFIGS_RESOLVED
 
     if _TUNED_MATMUL_CONFIGS_RESOLVED:
@@ -1544,7 +1544,9 @@ def resolve_tuned_matmul_configs() -> None:
         current_platform.get_device_capability() if current_platform.is_cuda() else None
     )
     arch_family = _get_tuned_matmul_arch_family(capability)
-    _TUNED_MATMUL_ARCH_FAMILY = arch_family
+    _GENERIC_MATMUL_ARCH = (
+        "sm100" if capability == DeviceCapability(10, 0) else arch_family
+    )
     if arch_family is None:
         _TUNED_MATMUL_CONFIGS_FOR_DEVICE = None
     else:
@@ -1570,7 +1572,19 @@ def _get_matmul_config(
         return default
     shape_config = device_configs.get((N, K))
     if shape_config is None:
-        if _TUNED_MATMUL_ARCH_FAMILY == "hopper":
+        if _GENERIC_MATMUL_ARCH == "sm100" and M <= 64:
+            # One tile spans M. Use one CTA per column tile, so the constexpr
+            # grid stride is independent of M. Keep the default K tile.
+            block_n = 32 if N < 16384 else 64
+            return {
+                **default,
+                "NUM_SMS": max(1, (N + block_n - 1) // block_n),
+                "BLOCK_SIZE_M": 16 if M <= 16 else 32 if M <= 32 else 64,
+                "BLOCK_SIZE_N": block_n,
+                "num_warps": 4,
+                "num_stages": 5 if M <= 16 else 4,
+            }
+        if _GENERIC_MATMUL_ARCH == "hopper":
             shape_config = _HOPPER_GENERIC_MATMUL_CONFIG
         else:
             return default

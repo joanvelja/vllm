@@ -139,6 +139,20 @@ def test_matmul_batch_invariance_across_tuned_m_buckets(m, transpose_b, n, k):
     assert torch.equal(single_output[0], batch_output[0])
 
 
+@skip_unsupported
+@pytest.mark.parametrize("n", [193, 16385])
+def test_untuned_matmul_preserves_fp32_rows_across_decode_tiles(n):
+    torch.manual_seed(42)
+    x = torch.randn(65, 514, dtype=torch.bfloat16, device=DEVICE_TYPE)[:, ::2]
+    w = torch.randn(n, 257, dtype=torch.bfloat16, device=DEVICE_TYPE)
+    bias = torch.randn(2 * n, dtype=torch.bfloat16, device=DEVICE_TYPE)[::2]
+    full = matmul_persistent(x, w.t(), bias, out_dtype=torch.float32)
+    assert full.dtype == torch.float32
+    for m in (1, 16, 17, 32, 33, 64):
+        y = matmul_persistent(x[-m:], w.t(), bias, out_dtype=torch.float32)
+        assert torch.equal(y.view(torch.int32), full[-m:].view(torch.int32))
+
+
 def test_hopper_generic_matmul_config_fallback(monkeypatch):
     """Untuned Hopper bf16 shapes use generic M buckets; tuned shapes win."""
     monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
@@ -147,7 +161,7 @@ def test_hopper_generic_matmul_config_fallback(monkeypatch):
     )
     monkeypatch.setattr(bi_configs, "_TUNED_MATMUL_CONFIGS_RESOLVED", False)
     monkeypatch.setattr(bi_configs, "_TUNED_MATMUL_CONFIGS_FOR_DEVICE", None)
-    monkeypatch.setattr(bi_configs, "_TUNED_MATMUL_ARCH_FAMILY", None)
+    monkeypatch.setattr(bi_configs, "_GENERIC_MATMUL_ARCH", None)
 
     default = {
         "BLOCK_SIZE_M": 128,
@@ -190,7 +204,7 @@ def test_hopper_generic_matmul_config_is_bf16_only_and_hopper_only(monkeypatch):
     )
     monkeypatch.setattr(bi_configs, "_TUNED_MATMUL_CONFIGS_RESOLVED", False)
     monkeypatch.setattr(bi_configs, "_TUNED_MATMUL_CONFIGS_FOR_DEVICE", None)
-    monkeypatch.setattr(bi_configs, "_TUNED_MATMUL_ARCH_FAMILY", None)
+    monkeypatch.setattr(bi_configs, "_GENERIC_MATMUL_ARCH", None)
     default = {"BLOCK_SIZE_M": 128}
 
     assert (
