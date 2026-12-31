@@ -450,6 +450,26 @@ def test_explicit_moe_backend(oracle, unknown, monkeypatch):
         assert selected_experts_class is not None
 
 
+@pytest.mark.parametrize(("alpha", "beta"), [(None, None), (1.702, 1.0), (0.0, 0.0)])
+def test_flashinfer_fp8_per_tensor_preserves_swiglu(alpha, beta):
+    """Folding dequantization scales must preserve optional SwiGLU parameters."""
+    config = fp8_oracle.make_fp8_moe_quant_config(
+        Fp8MoeBackend.FLASHINFER_CUTLASS,
+        w1_scale=torch.ones(2),
+        w2_scale=torch.ones(2),
+        a1_scale=torch.ones(()),
+        a2_scale=torch.ones(()),
+        gemm1_alpha=alpha,
+        gemm1_beta=beta,
+        swiglu_limit=7.0,
+    )
+    assert (config.gemm1_alpha, config.gemm1_beta, config.gemm1_clamp_limit) == (
+        alpha,
+        beta,
+        7.0,
+    )
+
+
 @pytest.mark.parametrize(
     ("use_aiter", "use_aiter_moe", "aiter_supported", "expected"),
     [
