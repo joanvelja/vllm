@@ -153,6 +153,30 @@ def test_untuned_matmul_preserves_fp32_rows_across_decode_tiles(n):
         assert torch.equal(y.view(torch.int32), full[-m:].view(torch.int32))
 
 
+@skip_unsupported
+@pytest.mark.parametrize(
+    "m,n,k", [(128, 1536, 1024), (129, 136, 128), (4097, 1536, 1024)]
+)
+def test_sm100_prefill_matches_decode_and_graph_replay(m, n, k):
+    if not current_platform.is_cuda() or not current_platform.is_device_capability(100):
+        pytest.skip("SM100 BF16 prefill")
+    # Untuned weight. Exercise both one- and two-CTA prefill, including tails.
+    torch.manual_seed(42)
+    x = torch.randn(m, k, device=DEVICE_TYPE, dtype=torch.bfloat16)
+    w = torch.randn(n, k, device=DEVICE_TYPE, dtype=torch.bfloat16)
+    # Calls smaller than one prefill tile retain the unsplit Triton reduction.
+    expected = torch.cat([bi.linear_batch_invariant(t, w) for t in x.split(127)])
+    actual = bi.linear_batch_invariant(x, w)
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        replay = bi.linear_batch_invariant(x, w)
+    x.copy_(x.flip(0))
+    graph.replay()
+    assert torch.equal(replay.view(torch.int16), expected.flip(0).view(torch.int16))
+
+
 def test_hopper_generic_matmul_config_fallback(monkeypatch):
     """Untuned Hopper bf16 shapes use generic M buckets; tuned shapes win."""
     monkeypatch.setattr(current_platform, "is_cuda", lambda: True)

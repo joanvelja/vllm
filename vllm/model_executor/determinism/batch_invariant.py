@@ -463,6 +463,50 @@ def matmul_persistent(
     split_k, two_pass = _get_matmul_split_k(M, N, K, dtype)
     if two_pass:
         return _matmul_split_k_two_pass(a, b, c, bias, config, split_k)
+    # _get_matmul_config returns the default object only for untuned shapes.
+    # Preserve tuned reductions (including segmented single-pass split-K).
+    # Keep symbolic M and pointer checks out of Dynamo's compiled path.
+    if (
+        not torch.compiler.is_compiling()
+        and M >= 128
+        and dtype == torch.bfloat16
+        and c.dtype == torch.bfloat16
+        and bias is None
+        and config is configs[dtype]
+        and split_k == 1
+        and N >= 128
+        and N % 8 == 0
+        and K >= 128
+        and K % 128 == 0
+        and a.is_contiguous()
+        and b.stride() == (1, K)
+        and a.is_cuda
+        and b.device == a.device
+        and current_platform.is_cuda()
+        and current_platform.is_device_capability((10, 0), a.get_device())
+        and (a.data_ptr() | b.data_ptr() | c.data_ptr()) % 16 == 0
+    ):
+        from quack.gemm import gemm
+
+        # Use two-CTA tiles when complete tiles can fill a wave. Both
+        # schedules fold K in order into FP32, as in the default Triton path.
+        two_cta = 2 * (M // 256) * (N // 256) >= NUM_SMS
+        tile = 256 if two_cta else 128
+        gemm(
+            a,
+            b.t(),
+            c,
+            None,
+            None,
+            tile,
+            tile,
+            2 if two_cta else 1,
+            1,
+            tile_K=64,
+            is_dynamic_persistent=True,
+            split_k=1,
+        )
+        return c
     config.setdefault("NUM_SMS", NUM_SMS)
     matmul_kernel_persistent[grid](
         a,
