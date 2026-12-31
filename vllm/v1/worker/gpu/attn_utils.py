@@ -145,6 +145,7 @@ def get_kv_cache_layer_configs(
     attn_layers = get_layers_from_vllm_config(vllm_config, layer_type)
     parallel_config = vllm_config.parallel_config
     use_dcp = parallel_config.max_dcp_size > 1
+    shared = {layer.kv_sharing_target_layer_name for layer in attn_layers.values()}
     for layer_name, attn_module in attn_layers.items():
         if attn_module.kv_sharing_target_layer_name:
             # This layer will use KV cache of the sharing target layer.
@@ -152,7 +153,11 @@ def get_kv_cache_layer_configs(
         # Skip modules that don't need KV cache (eg encoder-only attention)
         if layer_config := attn_module.get_kv_cache_config(vllm_config):
             layer_config = customize_layer_config(
-                attn_module.get_attn_backend(), layer_config, layer_name
+                attn_module.get_attn_backend(),
+                layer_config,
+                layer_name,
+                vllm_config=vllm_config,
+                shared=layer_name in shared,
             )
             group_config = parallel_config.for_group(attn_module.parallel_group)
             if use_dcp and group_config.decode_context_parallel_size == 1:

@@ -86,6 +86,11 @@ class AttentionBackend(ABC):
         on layer geometry that the cache spec does not hold, such as query heads."""
         return cls.get_supported_kernel_block_sizes(kv_cache_spec)
 
+    @classmethod
+    def supports_window_page_resize(cls, spec: AttentionSpec) -> bool:
+        """Whether the planner may select smaller supported kernel blocks."""
+        return False
+
     @staticmethod
     @abstractmethod
     def get_name() -> str:

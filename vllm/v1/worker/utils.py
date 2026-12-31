@@ -10,7 +10,7 @@ from typing import Any
 import numpy as np
 import torch
 
-from vllm.config import CacheConfig
+from vllm.config import CacheConfig, VllmConfig
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.utils import warmup_rocm_skinny_gemm_workspaces
@@ -503,7 +503,12 @@ def customize_attention_spec(
 
 
 def customize_layer_config(
-    backend: type[AttentionBackend], layer_config: KVCacheLayerConfig, layer_name: str
+    backend: type[AttentionBackend],
+    layer_config: KVCacheLayerConfig,
+    layer_name: str,
+    *,
+    vllm_config: VllmConfig | None = None,
+    shared: bool = False,
 ) -> KVCacheLayerConfig:
     """Apply `customize_attention_spec` to an attention layer's spec."""
     if not isinstance(layer_config.spec, AttentionSpec):
@@ -512,23 +517,37 @@ def customize_layer_config(
     if (
         layer_config.manager_cls is not SlidingWindowManager
         or type(spec) is not AttentionSpec
+        or vllm_config is None
+        or vllm_config.cache_config.enable_prefix_caching
+        or vllm_config.parallel_config.world_size != 1
+        or vllm_config.speculative_config is not None
+        or vllm_config.kv_transfer_config is not None
+        or vllm_config.cache_config.enable_extensible_kv_cache
+        or vllm_config.cache_config.num_gpu_blocks_override is not None
+        or vllm_config.attention_config.hisparse_config is not None
+        or vllm_config.cache_config.kv_cache_layout not in (None, "BLNHC")
     ):
         return replace(layer_config, spec=spec)
     # Only the worker has the backend and its per-layer kernel constraints.
     # Keep any mandatory padding or layout changes made by the backend.
+    resize = not shared and backend.supports_window_page_resize(spec)
+    if not resize and spec.page_size_padded is None:
+        return replace(layer_config, spec=spec)
     sizes = []
-    supported = backend.get_supported_kernel_block_sizes_for_layers(spec, [layer_name])
-    for b in range(spec.block_size, 0, -1):
-        if spec.block_size % b or not _block_size_is_supported([supported], b):
+    lower = 1 if resize else spec.block_size
+    for b in range(spec.block_size, lower - 1, -1):
+        if spec.block_size % b or (
+            b == spec.block_size and spec.page_size_padded is None
+        ):
             continue
         candidate = replace(layer_config.spec, block_size=b, page_size_padded=None)
-        actual = customize_attention_spec(backend, candidate, layer_name)
-        if actual != replace(spec, block_size=b, page_size_padded=None):
-            continue
+        target = replace(spec, block_size=b, page_size_padded=None)
         allowed = backend.get_supported_kernel_block_sizes_for_layers(
-            actual, [layer_name]
+            target, [layer_name]
         )
-        if _block_size_is_supported([allowed], b):
+        if not _block_size_is_supported([allowed], b):
+            continue
+        if customize_attention_spec(backend, candidate, layer_name) == target:
             sizes.append(b)
     return replace(layer_config, spec=spec, packed_block_sizes=tuple(sizes))
 

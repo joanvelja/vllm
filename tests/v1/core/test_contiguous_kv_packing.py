@@ -28,7 +28,7 @@ from vllm.config import CacheConfig
 from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import get_dtype_size
-from vllm.v1.attention.backends.cpu_attn import CPUAttentionBackend
+from vllm.v1.attention.backends.flash_attn import FlashAttentionBackend
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_planning import (
@@ -63,16 +63,25 @@ NUM_BLOCKS = 16
 
 
 @pytest.mark.parametrize(
-    ("block", "padding", "prefix", "windows", "expected_groups", "expected_block"),
+    (
+        "block",
+        "padding",
+        "prefix",
+        "width",
+        "windows",
+        "expected_groups",
+        "expected_block",
+    ),
     [
-        (32, True, False, 9, 5, 32),  # No smaller kernel block.
-        (64, False, False, 9, 2, 32),
-        (64, False, False, 7, 4, 64),  # Tied byte cost, keep the larger page.
-        (64, False, True, 9, 5, 64),  # Preserve prefix-cache granularity.
+        (16, True, False, 64, 9, 5, 16),  # No smaller kernel block.
+        (32, False, False, 64, 9, 2, 16),
+        (32, False, False, 64, 7, 4, 32),  # Tied byte cost, keep the larger page.
+        (32, False, True, 64, 9, 5, 32),  # Preserve prefix-cache granularity.
+        (128, False, False, 72, 9, 5, 128),  # Non-TMA loads would be misaligned.
     ],
 )
 def test_pack_sliding_pages(
-    block, padding, prefix, windows, expected_groups, expected_block
+    block, padding, prefix, width, windows, expected_groups, expected_block
 ):
     """Five full layers fit two window layers per block, or five at half size."""
     config = create_test_vllm_config(
@@ -81,7 +90,7 @@ def test_pack_sliding_pages(
     config.cache_config.kv_cache_layout = "BLNHC"
     config.cache_config.block_size = block
     full = AttentionSpec(
-        block_size=block, num_kv_heads=1, head_size=64, dtype=torch.float16
+        block_size=block, num_kv_heads=1, head_size=width, dtype=torch.float16
     )
     window = replace(full, num_kv_heads=2)
     if padding:
@@ -93,7 +102,10 @@ def test_pack_sliding_pages(
     for i in range(windows):
         name = f"window.{i}"
         layers[name] = customize_layer_config(
-            CPUAttentionBackend, sliding_window_layer(window, 512), name
+            FlashAttentionBackend,
+            sliding_window_layer(window, 512),
+            name,
+            vllm_config=config,
         )
     groups = get_kv_cache_groups(config, layers)
     assert sorted(n for g in groups for n in g.layer_names) == sorted(layers)

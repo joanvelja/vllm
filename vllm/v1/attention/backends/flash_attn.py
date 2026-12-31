@@ -546,6 +546,12 @@ class FlashAttentionBackend(AttentionBackend):
         return "FLASH_ATTN"
 
     @classmethod
+    def supports_window_page_resize(cls, spec: AttentionSpec) -> bool:
+        # A smaller page can switch FA4 to a non-TMA load, which needs
+        # 16-element alignment for both K and V.
+        return spec.head_size % 16 == 0 and spec.head_size_v % 16 == 0
+
+    @classmethod
     def supports_rswa(cls) -> bool:
         return True
 
