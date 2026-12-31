@@ -789,6 +789,8 @@ class KVCacheLayerConfig:
     is_draft: bool = field(default=False, kw_only=True, compare=False)
     """Whether a draft model owns this layer; excluded from equality so it never
     affects grouping."""
+    packed_block_sizes: tuple[int, ...] = field(default=(), kw_only=True, compare=False)
+    """Unpadded block sizes the worker can store without splitting a packed page."""
 
     @property
     def manager_cls(self) -> type[SingleTypeKVCacheManager]:

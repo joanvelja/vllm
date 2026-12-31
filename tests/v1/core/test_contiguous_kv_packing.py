@@ -16,6 +16,7 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
+from tests.config_utils import create_test_vllm_config
 from tests.v1.core.utils import (
     element_byte_addrs,
     full_layer,
@@ -27,6 +28,7 @@ from vllm.config import CacheConfig
 from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import get_dtype_size
+from vllm.v1.attention.backends.flash_attn import FlashAttentionBackend
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_planning import (
@@ -55,9 +57,62 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     MLAAttentionSpec,
 )
-from vllm.v1.worker.utils import allocate_kv_cache
+from vllm.v1.worker.utils import allocate_kv_cache, customize_layer_config
 
 NUM_BLOCKS = 16
+
+
+@pytest.mark.parametrize(
+    (
+        "block",
+        "padding",
+        "prefix",
+        "width",
+        "windows",
+        "expected_groups",
+        "expected_block",
+    ),
+    [
+        (16, True, False, 64, 9, 5, 16),  # No smaller kernel block.
+        (32, False, False, 64, 9, 2, 16),
+        (32, False, False, 64, 7, 4, 32),  # Tied byte cost, keep the larger page.
+        (32, False, True, 64, 9, 5, 32),  # Preserve prefix-cache granularity.
+        (128, False, False, 72, 9, 5, 128),  # Non-TMA loads would be misaligned.
+    ],
+)
+def test_pack_sliding_pages(
+    block, padding, prefix, width, windows, expected_groups, expected_block
+):
+    """Five full layers fit two window layers per block, or five at half size."""
+    config = create_test_vllm_config(
+        cache_config=CacheConfig(enable_prefix_caching=prefix)
+    )
+    config.cache_config.kv_cache_layout = "BLNHC"
+    config.cache_config.block_size = block
+    full = AttentionSpec(
+        block_size=block, num_kv_heads=1, head_size=width, dtype=torch.float16
+    )
+    window = replace(full, num_kv_heads=2)
+    if padding:
+        config.cache_config.skip_page_size_padded = 2 * window.page_size_bytes
+        window = replace(
+            window, page_size_padded=config.cache_config.skip_page_size_padded
+        )
+    layers = {f"full.{i}": full_layer(full) for i in range(5)}
+    for i in range(windows):
+        name = f"window.{i}"
+        layers[name] = customize_layer_config(
+            FlashAttentionBackend,
+            sliding_window_layer(window, 512),
+            name,
+            vllm_config=config,
+        )
+    groups = get_kv_cache_groups(config, layers)
+    assert sorted(n for g in groups for n in g.layer_names) == sorted(layers)
+    assert _pool_bytes_per_block(config, groups) == 5 * full.page_size_bytes
+    sliding = [g for g in groups if g.manager_cls is not FullAttentionManager]
+    assert len(sliding) == expected_groups
+    assert {g.block_size for g in sliding} == {expected_block}
 
 
 def _mla(head_size: int) -> MLAAttentionSpec:

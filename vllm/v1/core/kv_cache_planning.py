@@ -297,6 +297,8 @@ def unify_kv_cache_spec_page_size(
 
 def _get_kv_cache_groups_uniform_page_size(
     layer_configs: dict[str, KVCacheLayerConfig],
+    *,
+    warn_on_padding: bool = True,
 ) -> list[KVCacheGroup]:
     """Generates the KV cache groups for hybrid models with multiple
     attention types but still with a uniform page size (physical memory per
@@ -355,6 +357,8 @@ def _get_kv_cache_groups_uniform_page_size(
 
     Args:
         layer_configs: The KV cache config of each attention layer in the model
+        warn_on_padding: Whether to warn about padding for this plan.
+
     Returns:
         The generated KVCacheGroups
 
@@ -404,7 +408,7 @@ def _get_kv_cache_groups_uniform_page_size(
     grouped_layers = []
     for layers in layer_buckets:
         num_padding_layers = group_size - len(layers) % group_size
-        if num_padding_layers != group_size:
+        if warn_on_padding and num_padding_layers != group_size:
             logger.warning(
                 "Add %d padding layers, may waste at most %.2f%% KV cache memory",  # noqa
                 num_padding_layers,
@@ -921,6 +925,69 @@ def _ensure_min_page_size(
     return scaled, common_page
 
 
+def _pack_window_pages(
+    config: VllmConfig,
+    layers: dict[str, KVCacheLayerConfig],
+    groups: list[KVCacheGroup],
+) -> list[KVCacheGroup]:
+    """Pack more local layers in the existing block without charging either
+    policy more bytes for any interval of tokens."""
+    cc = config.cache_config
+    if (
+        cc.get_resolved_kv_cache_layout() != KVCacheLayout.BLNHC
+        or cc.enable_prefix_caching
+        or {lc.manager_cls for lc in layers.values()}
+        != {FullAttentionManager, SlidingWindowManager}
+        or any(
+            lc.is_draft
+            or type(lc.spec) is not AttentionSpec
+            or lc.spec.tokens_per_state != 1
+            for lc in layers.values()
+        )
+    ):
+        return groups
+    local = {
+        n: lc for n, lc in layers.items() if lc.manager_cls is SlidingWindowManager
+    }
+    sizes = set.intersection(*(set(lc.packed_block_sizes) for lc in local.values()))
+    if not sizes:
+        return groups
+    full = {lc.spec for lc in layers.values() if lc.manager_cls is FullAttentionManager}
+    windows = {lc.spec for lc in local.values()}
+    if (
+        len(full) != 1
+        or len(windows) != 1
+        or len({lc.manager_config for lc in layers.values()}) != 2
+    ):
+        return groups
+    primary = full.pop().block_size
+    window = windows.pop()
+    if primary % window.block_size or window.page_size_padded not in (
+        None,
+        cc.skip_page_size_padded,
+    ):
+        return groups
+
+    def cost(plan: list[KVCacheGroup], block: int) -> tuple[int, int]:
+        # A primary interval spans exactly primary // block local blocks.
+        # With nested divisors that also bounds every partial window.
+        stride = _pool_bytes_per_block(config, plan)
+        n = sum(g.manager_cls is SlidingWindowManager for g in plan)
+        return stride * (len(plan) - n), stride * n * (primary // block)
+
+    best = cost(groups, window.block_size)
+    for block in sorted(sizes, reverse=True):
+        if window.block_size % block:
+            continue
+        spec = replace(window, block_size=block, page_size_padded=None)
+        trial = layers | {n: replace(lc, spec=spec) for n, lc in local.items()}
+        candidate = _group_hybrid_layers(config, trial, warn_on_padding=False)
+        price = cost(candidate, block)
+        if price != best and price[0] <= best[0] and price[1] <= best[1]:
+            groups, best = candidate, price
+    return groups
+
+
 def get_kv_cache_groups(
     vllm_config: VllmConfig,
     layer_configs: dict[str, KVCacheLayerConfig],
@@ -950,6 +1017,16 @@ def get_kv_cache_groups(
         # full attention, or all layers are sliding window attention with the
         # same window size). Put all layers into one group.
         return [KVCacheGroup.from_layers(layer_configs)]
+    groups = _group_hybrid_layers(vllm_config, layer_configs)
+    return _pack_window_pages(vllm_config, layer_configs, groups)
+
+
+def _group_hybrid_layers(
+    vllm_config: VllmConfig,
+    layer_configs: dict[str, KVCacheLayerConfig],
+    *,
+    warn_on_padding: bool = True,
+) -> list[KVCacheGroup]:
     # Hidden-state layers use their own block table and must not be absorbed
     # into a compatible attention bucket.
     hidden_specs = {
@@ -981,7 +1058,9 @@ def get_kv_cache_groups(
         if fallback_groups is None:
             raise
         return fallback_groups
-    groups = _get_kv_cache_groups_uniform_page_size(filtered_spec)
+    groups = _get_kv_cache_groups_uniform_page_size(
+        filtered_spec, warn_on_padding=warn_on_padding
+    )
 
     # Add hidden-state layers back with page aligned to the common page.
     if hidden_specs:
