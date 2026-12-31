@@ -28,6 +28,7 @@ from vllm.v1.attention.backend import (
     MultipleOf,
 )
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -507,10 +508,29 @@ def customize_layer_config(
     """Apply `customize_attention_spec` to an attention layer's spec."""
     if not isinstance(layer_config.spec, AttentionSpec):
         return layer_config
-    return replace(
-        layer_config,
-        spec=customize_attention_spec(backend, layer_config.spec, layer_name),
-    )
+    spec = customize_attention_spec(backend, layer_config.spec, layer_name)
+    if (
+        layer_config.manager_cls is not SlidingWindowManager
+        or type(spec) is not AttentionSpec
+    ):
+        return replace(layer_config, spec=spec)
+    # Only the worker has the backend and its per-layer kernel constraints.
+    # Keep any mandatory padding or layout changes made by the backend.
+    sizes = []
+    supported = backend.get_supported_kernel_block_sizes_for_layers(spec, [layer_name])
+    for b in range(spec.block_size, 0, -1):
+        if spec.block_size % b or not _block_size_is_supported([supported], b):
+            continue
+        candidate = replace(layer_config.spec, block_size=b, page_size_padded=None)
+        actual = customize_attention_spec(backend, candidate, layer_name)
+        if actual != replace(spec, block_size=b, page_size_padded=None):
+            continue
+        allowed = backend.get_supported_kernel_block_sizes_for_layers(
+            actual, [layer_name]
+        )
+        if _block_size_is_supported([allowed], b):
+            sizes.append(b)
+    return replace(layer_config, spec=spec, packed_block_sizes=tuple(sizes))
 
 
 def _block_size_is_supported(

@@ -153,6 +153,20 @@ The current algorithm is:
 
     This padding strategy is still a work in progress.
 
+### Packing sliding windows in a shared block
+
+With the `BLNHC` layout, each block costs the stride of the widest group.
+For example, if that stride fits two window layers, nine such layers need
+five blocks per interval. Halving the window page size may fit five layers
+per block. The same interval then costs two groups times two blocks, or
+four blocks in total.
+
+For single-worker full and sliding attention without prefix caching, the
+planner can remove shared-page padding and try smaller window pages
+supported by every sliding layer's backend. It keeps the primary block
+size and requires that neither policy pay more bytes for any token interval.
+The sliding window's attention span does not change.
+
 ### Case 5: KV sharing
 
 KV sharing refers to a layer using the KV cache of another layer, e.g., gemma-3n.
