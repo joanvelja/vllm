@@ -250,5 +250,51 @@ def test_flashinfer_fp4_moe_no_graph(
         )
 
 
+@torch.inference_mode()
+def test_flashinfer_cutlass_gelu_tanh():
+    """A gate of -3 separates tanh GELU from erf GELU even after BF16 rounding."""
+    config = FusedMoEConfig(
+        num_experts=2,
+        experts_per_token=2,
+        hidden_dim=128,
+        intermediate_size=128,
+        num_local_experts=2,
+        num_logical_experts=2,
+        activation=MoEActivation.GELU_TANH,
+        device="cuda",
+        moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
+        in_dtype=torch.bfloat16,
+        routing_method=RoutingMethodType.TopK,
+    )
+    experts = FlashInferExperts(config, FusedMoEQuantConfig.make())
+    x = torch.zeros((1, 128), device="cuda", dtype=torch.bfloat16)
+    x[:, 0] = 1
+    # CUTLASS expects [up; gate]. Both experts return GELU(-3) * 1.
+    w31 = x.new_zeros((2, 256, 128))
+    w31[:, :128, 0] = 1
+    w31[:, 128:, 0] = -3
+    output = torch.empty_like(x)
+    experts.apply(
+        output=output,
+        hidden_states=x,
+        w1=w31,
+        w2=torch.eye(128, device=x.device, dtype=x.dtype).repeat(2, 1, 1),
+        topk_weights=torch.full((1, 2), 0.5, device=x.device, dtype=torch.float32),
+        topk_ids=torch.tensor([[0, 1]], device=x.device, dtype=torch.int32),
+        activation=config.activation,
+        global_num_experts=2,
+        expert_map=None,
+        a1q_scale=None,
+        a2_scale=None,
+        workspace13=None,
+        workspace2=None,
+        expert_tokens_meta=None,
+        apply_router_weight_on_input=False,
+    )
+    gate = torch.full_like(x, -3, dtype=torch.float32)
+    expected = torch.nn.functional.gelu(gate, approximate="tanh").to(x.dtype)
+    torch.testing.assert_close(output, expected, atol=0, rtol=0)
+
+
 if __name__ == "__main__":
     test_flashinfer_fp4_moe_no_graph((2, 1024, 1024), 40, 1, torch.half)
