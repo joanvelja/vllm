@@ -236,7 +236,33 @@ def flash_attn_supports_kv_cache_dtype(
     head_size: int | None = None,
     head_size_v: int | None = None,
     has_sinks: bool = False,
+    block_size: int | None = None,
 ) -> bool:
+    if kv_cache_dtype == "bf16_k_fp8_v":
+        from vllm.config import get_current_vllm_config_or_none
+
+        config = get_current_vllm_config_or_none()
+        model = config.model_config if config is not None else None
+        if (
+            not current_platform.is_device_capability_family(90)
+            or not is_fa_version_supported(4)
+            or (
+                model is not None
+                and (model.is_diffusion or model.rswa_window is not None)
+            )
+            or requires_alibi
+            or has_sinks
+            or head_size_v not in (None, head_size)
+        ):
+            return False
+        try:
+            from vllm.vllm_flash_attn.cute.interface import supports_sm90_mixed_v
+        except ImportError:
+            return False
+        return head_size is None or (
+            supports_sm90_mixed_v(head_size, 16 if block_size is None else block_size)
+            and get_flash_attn_version(head_size=head_size, fp8_kv_cache=True) == 4
+        )
     if kv_cache_dtype == "fp8_e5m2":
         return False
     if current_platform.is_xpu():

@@ -42,6 +42,20 @@ You can configure how the quantization scales are computed in vLLM using three d
 - `kv_cache_dtype="nvfp4"` on dense MLA models: see [NVFP4 KV Cache for Dense MLA](#nvfp4-kv-cache-for-dense-mla)
 - `kv_cache_dtype="nvfp4_swa_fp8"` / `"nvfp4_4over6_swa_fp8"`: NVFP4 for full-attention layers and FP8 for sliding-window layers; see [Hybrid NVFP4/FP8 KV Cache for Sliding-Window Models](#hybrid-nvfp4fp8-kv-cache-for-sliding-window-models-nvfp4_swa_fp8)
 
+### BF16 keys and FP8 values on Hopper
+
+Set `--kv-cache-dtype bf16_k_fp8_v` to keep queries and keys in BF16 and
+store values in E4M3FN. Each key/value pair takes three bytes per feature
+instead of four with BF16. The amount of usable cache also depends on page
+padding and how vLLM groups sliding-window and full-attention layers.
+
+This mode requires the FlashAttention 4 mixed-value kernel on Hopper, a BF16
+decoder, equal key and value head sizes of 256 or 512, and kernel pages of
+16, 32, or a multiple of 64 tokens. It supports causal and sliding-window
+attention without sinks, soft capping, custom masks, or decode context
+parallelism. Values use a fixed scale of one and saturate at ±448. Check
+accuracy on the target workload before using this format.
+
 ### NVFP4 KV Cache for Dense MLA
 
 On dense MLA models (e.g. DeepSeek-V3, Kimi-K3), `kv_cache_dtype="nvfp4"` stores the 512 latent dims as NVFP4 and the 64 RoPE dims as FP8: 352 bytes per token per layer, instead of 576 for FP8.

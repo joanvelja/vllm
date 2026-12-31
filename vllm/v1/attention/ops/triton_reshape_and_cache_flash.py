@@ -30,6 +30,72 @@ def _is_supported_kv_cache_dtype(kv_cache_dtype: str) -> bool:
 
 
 @triton.jit
+def _store_mixed_v(
+    K,
+    V,
+    K_OUT,
+    V_OUT,
+    SLOTS,
+    k_token,
+    k_head,
+    v_token,
+    v_head,
+    k_block_stride: tl.int64,
+    k_token_stride,
+    k_head_stride,
+    v_block_stride: tl.int64,
+    v_token_stride,
+    v_head_stride,
+    PAGE: tl.constexpr,
+    D: tl.constexpr,
+):
+    token = tl.program_id(0).to(tl.int64)
+    head = tl.program_id(1)
+    slot = tl.load(SLOTS + token).to(tl.int64)
+    if slot < 0:
+        return
+    j = tl.arange(0, D)
+    k = tl.load(K + token * k_token + head * k_head + j)
+    v = tl.load(V + token * v_token + head * v_head + j)
+    # Each view's strides use its own element size.
+    block, row = slot // PAGE, slot % PAGE
+    ko = block * k_block_stride + row * k_token_stride + head * k_head_stride
+    vo = block * v_block_stride + row * v_token_stride + head * v_head_stride
+    tl.store(K_OUT + ko + j, k)
+    tl.store(
+        V_OUT + vo + j, tl.clamp(v.to(tl.float32), -448.0, 448.0).to(tl.float8e4nv)
+    )
+
+
+def reshape_and_cache_mixed_v(
+    key: torch.Tensor,
+    value: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    slot_mapping: torch.Tensor,
+) -> None:
+    """Write BF16 K and unit-scale E4M3FN V directly into packed pages."""
+    if slot_mapping.numel() == 0:
+        return
+    assert key.dtype == value.dtype == torch.bfloat16
+    assert key.stride(-1) == value.stride(-1) == slot_mapping.stride(0) == 1
+    _store_mixed_v[(slot_mapping.numel(), key.shape[1])](
+        key,
+        value,
+        key_cache,
+        value_cache,
+        slot_mapping,
+        *key.stride()[:2],
+        *value.stride()[:2],
+        *key_cache.stride()[:3],
+        *value_cache.stride()[:3],
+        PAGE=key_cache.shape[1],
+        D=key.shape[2],
+        num_warps=1,
+    )
+
+
+@triton.jit
 def reshape_and_cache_kernel_flash(
     key_ptr,  # [num_tokens, num_heads, head_size]
     value_ptr,  # [num_tokens, num_heads, head_size]

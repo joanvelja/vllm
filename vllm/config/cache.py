@@ -49,6 +49,7 @@ CacheDType = Literal[
     "bfloat16",
     "fp8",
     "fp8_e4m3",
+    "bf16_k_fp8_v",
     "fp8_e5m2",
     "fp8_inc",
     "fp8_ds_mla",
@@ -271,6 +272,8 @@ class CacheConfig:
     `register_kv_cache_dtype` are accepted (see vllm.config.cache).
     CUDA 11.8+ supports fp8 (=fp8_e4m3) and fp8_e5m2. ROCm (AMD GPU) supports
     fp8 (=fp8_e4m3). Intel Gaudi (HPU) supports fp8 (using fp8_inc).
+    "bf16_k_fp8_v" keeps queries and keys in BF16 and stores values in
+    E4M3FN at unit scale (Hopper FA4, head size 256 or 512).
     Some models (namely DeepSeekV3.2) default to fp8, set to bfloat16 to use
     bfloat16 instead, this is an invalid option for models that do not default
     to fp8.

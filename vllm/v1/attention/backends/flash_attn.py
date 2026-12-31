@@ -4,7 +4,7 @@
 
 import copy
 import functools
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, ClassVar
 
 import numpy as np
@@ -473,7 +473,16 @@ class FlashAttentionBackend(AttentionBackend):
         "bfloat16",
         "fp8",
         "fp8_e4m3",
+        "bf16_k_fp8_v",
     ]
+
+    @classmethod
+    def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
+        if spec.kv_quant_mode != KVQuantMode.BF16_K_FP8_V:
+            return spec
+        if spec.head_size != spec.head_size_v:
+            raise ValueError("Mixed KV requires equal key and value head sizes")
+        return replace(spec, state_content_bytes=3 * spec.head_size)
 
     @staticmethod
     def _get_sm90_fa4_fp8_kv_block_size(
@@ -527,6 +536,11 @@ class FlashAttentionBackend(AttentionBackend):
     ) -> list[int | MultipleOf]:
         if current_platform.is_xpu():
             return cls._get_xpu_kernel_block_sizes()
+        if (
+            isinstance(kv_cache_spec, AttentionSpec)
+            and kv_cache_spec.kv_quant_mode == KVQuantMode.BF16_K_FP8_V
+        ):
+            return [16, 32, MultipleOf(64)]
         if block_size := cls._get_sm90_fa4_fp8_kv_block_size(kv_cache_spec):
             return [block_size]
         return [MultipleOf(16)]
@@ -603,6 +617,12 @@ class FlashAttentionBackend(AttentionBackend):
             return True
         if kv_cache_dtype not in cls.supported_kv_cache_dtypes:
             return False
+        # Derived backends such as DiffKV have their own cache writers.
+        if (
+            kv_cache_dtype == "bf16_k_fp8_v"
+            and cls.get_impl_cls() is not FlashAttentionImpl
+        ):
+            return False
         if is_quantized_kv_cache(kv_cache_dtype):
             return flash_attn_supports_kv_cache_dtype(kv_cache_dtype)
         return True
@@ -634,6 +654,23 @@ class FlashAttentionBackend(AttentionBackend):
         use_mm_prefix: bool,
         device_capability: DeviceCapability,
     ) -> str | None:
+        if kv_cache_dtype == "bf16_k_fp8_v":
+            if (
+                device_capability != DeviceCapability(9, 0)
+                or dtype != torch.bfloat16
+                or use_mla
+                or use_sparse
+                or use_mm_prefix
+                or not flash_attn_supports_kv_cache_dtype(
+                    kv_cache_dtype,
+                    head_size=head_size,
+                    head_size_v=getattr(cls, "head_size_v", None),
+                    has_sinks=has_sink,
+                    block_size=block_size,
+                )
+            ):
+                return "bf16_k_fp8_v requires Hopper FA4 with mixed V support"
+            return None
         if (
             device_capability == DeviceCapability(9, 0)
             and kv_cache_dtype is not None
@@ -895,9 +932,8 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
                 get_flash_attn_version(
                     head_size=self.headdim,
                     head_size_v=getattr(kv_cache_spec, "head_size_v", None),
-                    fp8_kv_cache=(
-                        kv_cache_spec.kv_quant_mode == KVQuantMode.FP8_PER_TENSOR
-                    ),
+                    fp8_kv_cache=kv_cache_spec.kv_quant_mode
+                    in (KVQuantMode.FP8_PER_TENSOR, KVQuantMode.BF16_K_FP8_V),
                 )
             }
         # FA3 layers need the AOT scheduler metadata under full CUDA graphs.
@@ -1319,6 +1355,7 @@ class FlashAttentionImpl(AttentionImpl):
         else:
             self.sliding_window = (sliding_window - 1, 0)
         self.kv_cache_dtype = kv_cache_dtype
+        self.mixed_v = self.kv_quant_mode == KVQuantMode.BF16_K_FP8_V
         if logits_soft_cap is None:
             # In flash-attn, setting logits_soft_cap as 0 means no soft cap.
             logits_soft_cap = 0
@@ -1334,7 +1371,8 @@ class FlashAttentionImpl(AttentionImpl):
             head_size=head_size,
             has_sinks=sinks is not None,
             requires_softcap=bool(self.logits_soft_cap),
-            fp8_kv_cache=self.kv_quant_mode == KVQuantMode.FP8_PER_TENSOR,
+            fp8_kv_cache=self.mixed_v
+            or self.kv_quant_mode == KVQuantMode.FP8_PER_TENSOR,
         )
         logger.info_once(
             "Using FlashAttention version %s",
@@ -1342,6 +1380,19 @@ class FlashAttentionImpl(AttentionImpl):
         )
         # Cache the batch invariant result for use in forward passes
         self.batch_invariant_enabled = envs.VLLM_BATCH_INVARIANT
+
+        # A layer can pass its backend directly and bypass selection.
+        if self.mixed_v and (
+            type(self) is not FlashAttentionImpl
+            or attn_type != AttentionType.DECODER
+            or self.dcp_world_size > 1
+            or self.logits_soft_cap
+            or self.vllm_flash_attn_version != 4
+        ):
+            raise NotImplementedError(
+                "bf16_k_fp8_v requires standard FA4 decoder attention without "
+                "DCP or softcap"
+            )
 
         if is_quantized_kv_cache(
             self.kv_cache_dtype
@@ -1376,7 +1427,7 @@ class FlashAttentionImpl(AttentionImpl):
             and self.kv_quant_mode == KVQuantMode.FP8_PER_TENSOR
         )
         self.supports_quant_query_input = flash_attn_supports_quant_query_input() and (
-            not uses_sm90_fa4_fp8_kv_dequant
+            not uses_sm90_fa4_fp8_kv_dequant and not self.mixed_v
         )
         if uses_sm90_fa4_fp8_kv_dequant and self.dcp_world_size > 1:
             # DCP context attention is non-causal, which the SM90 FP8 MMA
@@ -1404,6 +1455,8 @@ class FlashAttentionImpl(AttentionImpl):
     def _descale(
         self, scale: torch.Tensor, scale_float: float, shape: tuple[int, int]
     ) -> torch.Tensor | None:
+        if self.mixed_v:
+            return None
         # FA4 reads a missing descale as 1.0. Except on the SM90 native FP8 path
         # (FP8 Q), which reads broadcast descales in place, the FA4 wrapper copies
         # every expanded view into a contiguous tensor: three copy kernels per
@@ -1441,8 +1494,8 @@ class FlashAttentionImpl(AttentionImpl):
             query: shape = [num_tokens, num_heads, head_size]
             key: shape = [num_tokens, num_kv_heads, head_size]
             value: shape = [num_tokens, num_kv_heads, head_size]
-            kv_cache: shape =
-                [num_blocks, num_kv_heads, block_size, 2 * head_size]
+            kv_cache: shape `[num_blocks, num_kv_heads, block_size, content]`.
+                Mixed BF16 keys and E4M3FN values take 3 * head_size bytes.
             attn_metadata: Metadata for attention.
             output: Tensor that the attention result is written into.
             output_scale: Scale for fused output quantization; not supported
@@ -1496,8 +1549,7 @@ class FlashAttentionImpl(AttentionImpl):
                 layer,
             )
 
-        # (B, H, N, 2*D) -> ((B, N, H, D), (B, N, H, D))
-        key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
+        key_cache, value_cache = self._split_cache(kv_cache)
         # Fix degenerate strides on size-1 dims (e.g. num_kv_heads=1 with TP).
         # FA3/4 on H100+ uses TMA, which requires ≥16-byte stride alignment.
         # See vllm.utils.torch_utils.canonicalize_singleton_dim_strides.
@@ -1516,7 +1568,7 @@ class FlashAttentionImpl(AttentionImpl):
             )
         key_cache, value_cache = fixed_k, fixed_v
 
-        if is_quantized_kv_cache(self.kv_cache_dtype):
+        if not self.mixed_v and is_quantized_kv_cache(self.kv_cache_dtype):
             # queries are quantized in the attention layer
             key_cache = key_cache.view(current_platform.fp8_dtype())
             value_cache = value_cache.view(current_platform.fp8_dtype())
@@ -1717,6 +1769,14 @@ class FlashAttentionImpl(AttentionImpl):
             )
             return output
 
+    def _split_cache(self, kv_cache: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        data = kv_cache.transpose(1, 2)
+        if self.mixed_v:
+            k, v = data.split((2 * self.head_size, self.head_size), dim=-1)
+            return k.view(torch.bfloat16), v.view(torch.float8_e4m3fn)
+        key, value = data.split(self.head_size, dim=-1)
+        return key, value
+
     def do_kv_cache_update(
         self,
         layer: torch.nn.Module,
@@ -1732,8 +1792,14 @@ class FlashAttentionImpl(AttentionImpl):
 
         # Scatter write into the KV cache using slot_mapping indices.
         # No TMA kernel is invoked here, so stride canonicalization is not needed.
-        # (B, H, N, 2*D) -> ((B, N, H, D), (B, N, H, D))
-        key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
+        key_cache, value_cache = self._split_cache(kv_cache)
+        if self.mixed_v:
+            from vllm.v1.attention.ops.triton_reshape_and_cache_flash import (
+                reshape_and_cache_mixed_v,
+            )
+
+            reshape_and_cache_mixed_v(key, value, key_cache, value_cache, slot_mapping)
+            return
 
         # Reshape the input keys and values and store them in the cache.
         # Skip this if sharing KV cache with an earlier attention layer.
