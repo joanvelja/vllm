@@ -617,6 +617,12 @@ class FlashAttentionBackend(AttentionBackend):
             return True
         if kv_cache_dtype not in cls.supported_kv_cache_dtypes:
             return False
+        # Derived backends such as DiffKV have their own cache writers.
+        if (
+            kv_cache_dtype == "bf16_k_fp8_v"
+            and cls.get_impl_cls() is not FlashAttentionImpl
+        ):
+            return False
         if is_quantized_kv_cache(kv_cache_dtype):
             return flash_attn_supports_kv_cache_dtype(kv_cache_dtype)
         return True
@@ -1375,14 +1381,17 @@ class FlashAttentionImpl(AttentionImpl):
         # Cache the batch invariant result for use in forward passes
         self.batch_invariant_enabled = envs.VLLM_BATCH_INVARIANT
 
+        # A layer can pass its backend directly and bypass selection.
         if self.mixed_v and (
-            attn_type != AttentionType.DECODER
+            type(self) is not FlashAttentionImpl
+            or attn_type != AttentionType.DECODER
             or self.dcp_world_size > 1
             or self.logits_soft_cap
             or self.vllm_flash_attn_version != 4
         ):
             raise NotImplementedError(
-                "bf16_k_fp8_v requires FA4 decoder attention without DCP or softcap"
+                "bf16_k_fp8_v requires standard FA4 decoder attention without "
+                "DCP or softcap"
             )
 
         if is_quantized_kv_cache(

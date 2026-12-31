@@ -49,7 +49,7 @@ def _store_mixed_v(
     PAGE: tl.constexpr,
     D: tl.constexpr,
 ):
-    token = tl.program_id(0)
+    token = tl.program_id(0).to(tl.int64)
     head = tl.program_id(1)
     slot = tl.load(SLOTS + token).to(tl.int64)
     if slot < 0:

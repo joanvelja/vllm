@@ -963,6 +963,9 @@ def test_sm90_mixed_cache_preserves_keys(default_vllm_config, head_size):
         return
     assert supports_sm90_mixed_v(head_size, 16)
     assert FlashAttentionBackend.supports_kv_cache_dtype(cache_dtype)
+    from vllm.v1.attention.backends.flash_attn_diffkv import FlashAttentionDiffKVBackend
+
+    assert not FlashAttentionDiffKVBackend.supports_kv_cache_dtype(cache_dtype)
     with torch.device("cuda"), set_default_torch_dtype(torch.bfloat16):
         layer = Attention(
             num_heads=8,

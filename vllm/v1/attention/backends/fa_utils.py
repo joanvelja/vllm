@@ -239,9 +239,17 @@ def flash_attn_supports_kv_cache_dtype(
     block_size: int | None = None,
 ) -> bool:
     if kv_cache_dtype == "bf16_k_fp8_v":
+        from vllm.config import get_current_vllm_config_or_none
+
+        config = get_current_vllm_config_or_none()
+        model = config.model_config if config is not None else None
         if (
             not current_platform.is_device_capability_family(90)
             or not is_fa_version_supported(4)
+            or (
+                model is not None
+                and (model.is_diffusion or model.rswa_window is not None)
+            )
             or requires_alibi
             or has_sinks
             or head_size_v not in (None, head_size)
