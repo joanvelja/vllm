@@ -940,6 +940,71 @@ def test_causal_backend_correctness(
         )
 
 
+@pytest.mark.parametrize("head_size", [256, 512])
+@torch.inference_mode()
+def test_sm90_mixed_cache_preserves_keys(default_vllm_config, head_size):
+    """A BF16 key bit changes the score by one. The V rounding is observable too."""
+    from vllm.config import CacheConfig
+    from vllm.model_executor.layers.attention import Attention
+    from vllm.utils.torch_utils import set_default_torch_dtype
+    from vllm.v1.attention.backends.flash_attn import (
+        FlashAttentionBackend,
+        FlashAttentionMetadata,
+    )
+
+    cache_dtype = "bf16_k_fp8_v"
+    if not current_platform.is_device_capability_family(90):
+        assert not FlashAttentionBackend.supports_kv_cache_dtype(cache_dtype)
+        return
+    try:
+        from vllm.vllm_flash_attn.cute.interface import supports_sm90_mixed_v
+    except ImportError:
+        assert not FlashAttentionBackend.supports_kv_cache_dtype(cache_dtype)
+        return
+    assert supports_sm90_mixed_v(head_size, 16)
+    assert FlashAttentionBackend.supports_kv_cache_dtype(cache_dtype)
+    with torch.device("cuda"), set_default_torch_dtype(torch.bfloat16):
+        layer = Attention(
+            num_heads=8,
+            head_size=head_size,
+            scale=1.0,
+            num_kv_heads=1,
+            attn_backend=FlashAttentionBackend,
+            cache_config=CacheConfig(cache_dtype=cache_dtype),
+        )
+        pool = torch.full((2, 2, 16, 1, 3 * head_size), 0x7F, dtype=torch.uint8)
+        expected = pool.clone()
+        cache = pool[:, 1].transpose(1, 2)
+        slots = torch.tensor([17, -1, 16])
+        key = torch.zeros(4, 1, head_size, dtype=torch.bfloat16)
+        key[2, 0, 0], key[0, 0, 0] = 1 + 1 / 128, 1
+        value = torch.zeros_like(key)
+        value[2] = 1 + 1 / 32
+        layer.impl.do_kv_cache_update(layer, key, value, cache, slots)
+        packed = torch.cat(
+            (key.view(torch.uint8), value.to(torch.float8_e4m3fn).view(torch.uint8)), -1
+        )
+        expected[1, 1, :2] = packed[[2, 0]]
+        assert torch.equal(pool, expected)
+
+        query = torch.zeros(1, 8, head_size, dtype=torch.bfloat16)
+        query[..., 0] = 128
+        meta = FlashAttentionMetadata(
+            num_actual_tokens=1,
+            max_query_len=1,
+            query_start_loc=torch.tensor([0, 1], dtype=torch.int32),
+            max_seq_len=2,
+            seq_lens=torch.tensor([2], dtype=torch.int32),
+            block_table=torch.tensor([[1]], dtype=torch.int32),
+            slot_mapping=slots,
+        )
+        out = layer.impl.forward(
+            layer, query, key, value, cache, meta, torch.empty_like(query)
+        )
+        truth = torch.ones_like(out, dtype=torch.float32).sigmoid()
+        torch.testing.assert_close(out.float(), truth, rtol=0, atol=0.005)
+
+
 @pytest.mark.skipif(
     not current_platform.is_device_capability_family(100),
     reason="FA4 takes FP8 Q/K/V with descales on Blackwell.",

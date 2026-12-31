@@ -74,6 +74,7 @@ class KVQuantMode(IntEnum):
     # False). Registered handlers return this when they own kernel selection
     # rather than reusing an upstream kernel path. See KVCacheDTypeHandler.
     CUSTOM = 15
+    BF16_K_FP8_V = 16  # BF16 keys and unit-scale E4M3FN values
 
     @property
     def is_per_token_head(self) -> bool:
@@ -121,6 +122,8 @@ def get_kv_quant_mode(kv_cache_dtype: str) -> KVQuantMode:
     handler = get_kv_cache_dtype_handler(kv_cache_dtype)
     if handler is not None:
         return handler.quant_mode()
+    if kv_cache_dtype == "bf16_k_fp8_v":
+        return KVQuantMode.BF16_K_FP8_V
     if kv_cache_dtype == "int4_per_token_head":
         return KVQuantMode.INT4_PER_TOKEN_HEAD
     if kv_cache_dtype == "int8_per_token_head":

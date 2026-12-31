@@ -58,6 +58,27 @@ class TestIthHandler:
         return KVQuantMode.INT8_PER_TOKEN_HEAD
 
 
+@pytest.mark.parametrize("head_size", [256, 512])
+def test_mixed_flash_kv_page_size(head_size: int):
+    """Mixed pages retain the logical dimensions and take three bytes per pair."""
+    from vllm.v1.attention.backends.flash_attn import FlashAttentionBackend
+    from vllm.v1.kv_cache_interface import AttentionSpec
+
+    cache_dtype = CacheConfig(cache_dtype="bf16_k_fp8_v").cache_dtype
+    spec = FlashAttentionBackend.customize_spec(
+        AttentionSpec(
+            block_size=32,
+            num_kv_heads=2,
+            head_size=head_size,
+            dtype=STR_DTYPE_TO_TORCH_DTYPE[cache_dtype],
+            kv_quant_mode=get_kv_quant_mode(cache_dtype),
+        )
+    )
+    assert spec.head_size == spec.head_size_v == head_size
+    assert spec.page_size_bytes == 32 * 2 * head_size * 3
+    assert spec.dtype == torch.uint8
+
+
 def test_register_kv_cache_dtype():
     """Registration appends to the mutable lists and injects the dtype."""
     assert "test-c8" in KV_CACHE_DTYPES
